@@ -189,6 +189,8 @@ def configure_airgun():
                 'screenshots_path': settings.ui.screenshots_path,
                 'headless': getattr(settings.ui, 'headless', True),
                 'slow_mo': getattr(settings.ui, 'slow_mo', 0),
+                'record_video': getattr(settings.ui, 'record_video', False),
+                'videos_path': getattr(settings.ui, 'videos_path', 'videos/'),
             },
         }
     )
