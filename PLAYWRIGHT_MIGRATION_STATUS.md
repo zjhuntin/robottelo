@@ -7,9 +7,8 @@ We rewrote airgun to run on Playwright instead of Selenium. The core migration i
 13 UI tests pass end-to-end against a live Satellite 6.19 instance. One known bug remains: the ACE code editor doesn't reliably save content through form submission under Playwright's faster execution model.
 
 **Branches:**
-- Airgun: `zjhuntin/airgun` branch `playwright-migration` (25 commits, pushed)
+- Airgun: `zjhuntin/airgun` branch `playwright-migration` (6 commits, pushed)
 - Robottelo: branch `playwright-migration` (1 commit + local config changes)
-- Jira epic: [SAT-46590](https://redhat.atlassian.net/browse/SAT-46590)
 
 ---
 
@@ -270,11 +269,10 @@ self.browser.execute_script(f"ace.edit('{id}').setValue(arguments[0])", value)
 
 This updates ACE's in-memory buffer. But Satellite's template form has a separate change listener that syncs the buffer to a hidden `<textarea>` form field. Under Selenium, execution was slow enough that this listener fired before the test clicked Submit. Under Playwright, `setValue()` and the Submit click happen so fast that the listener never runs, and the form sends the old content.
 
-We tried two approaches:
+We tried three approaches:
 1. **Triggering ACE's internal change signal** — `editor.session._signal('change')` crashed ACE's `onDocumentChange` handler because it expects a structured delta object describing what changed, not a bare signal.
 2. **Dispatching DOM events on the textarea** — Dispatching `change` and `input` events on the backing textarea caused a feedback loop where the value was written twice.
-
-The fix will likely involve either finding the correct ACE callback to invoke, or switching from `setValue()` to Playwright's keyboard API to type into the editor character-by-character (slower but guaranteed to trigger all change listeners).
+3. **`press_sequentially()` (current approach)** — Click the editor's textarea, select all with Ctrl+A, then type the new value character by character using Playwright's `press_sequentially(delay=5)`. This fires every keydown/keypress/keyup event, which should trigger ACE's internal change listeners and Satellite's form sync handler. Implemented but not yet validated with a test run.
 
 **What this blocks:** Any test that creates or edits template content through the ACE editor. This includes job templates, provisioning templates, partition tables, and report templates (though report template tests that only read templates still pass).
 
@@ -295,21 +293,6 @@ These will almost certainly surface new widget issues. The simple views proved t
 
 The `save_downloaded_file()` method works reliably when callers pass a `trigger` callable. Nine entity files have been updated to use this pattern. However, the fallback path (event-listener based, for cases where the caller doesn't pass a trigger) is less reliable because the `page.on('download')` event may not fire before the download is checked. Any entity that still uses the old calling convention without a trigger will need to be updated if downloads fail.
 
-### Commits need cleanup before PR
-
-The airgun branch has 25 commits that reflect the iterative debugging process:
-
-```
-fix SatTab locator for Rails-style nav-tabs
-fix SatTab click and is_active for Rails-style tabs    <- two commits for one fix
-fix FilteredDropdown to click Select2 container
-fix(views): convert Bootstrap buttons to Button(locator=...)
-fix(views): convert remaining Bootstrap buttons        <- continuation of previous
-fix(xpath): restore // on multi-line string continuation lines  <- fixing the bulk fix
-```
-
-Before opening a PR to `SatelliteQE/airgun`, these should be reorganized into a clean, reviewable sequence — probably one commit per major area (dependencies, browser layer, widget library, view imports, entity methods, XPath scoping).
-
 ### No migration guide exists
 
 Other airgun contributors need to understand the patterns that changed. These are the non-obvious things that will trip people up:
@@ -323,6 +306,100 @@ Other airgun contributors need to understand the patterns that changed. These ar
 ### CI pipeline hasn't been validated
 
 We built a `Dockerfile.playwright` and a `Jenkinsfile.playwright` for running tests in CI. The container image is designed to run on the private registry at `images.paas.redhat.com`. But we haven't triggered an actual Jenkins pipeline run. This was deferred because validating CI infrastructure while the tests themselves are still being debugged adds noise without value.
+
+---
+
+## Known Risks Ahead
+
+Beyond the ACE editor bug and the untested complex views, a code-level audit identified several patterns that are likely to cause failures as testing expands. These are problems we have not hit yet but expect to.
+
+### Timing: `time.sleep()` used as a synchronization mechanism
+
+There are 37 `time.sleep()` calls across 12 entity files and `widgets.py`. These exist because `ensure_page_safe()` does not cover every kind of UI state change — it checks jQuery, AJAX, Angular, and spinners, but not React re-renders, dropdown animations, or table reloads.
+
+Under Selenium, these sleeps were usually long enough because Selenium itself added latency. Playwright is faster, so two things will happen: some sleeps will be too short (the UI is not ready when the sleep ends), and others will be unnecessarily long (wasting test time waiting for something that finished instantly).
+
+The worst cases:
+
+- **`job_invocation.py`** — Three methods use `time.sleep(3)` both before and after constructing a view object, with no condition-based wait. The view may be instantiated before the page has rendered.
+- **`contentview_new.py`** — `time.sleep(5)` with a comment saying it waits for a "Loading" widget. Should be replaced with a wait for the loading indicator to disappear.
+- **`host.py`** and **`host_new.py`** — Multiple `sleep(2)` and `sleep(3)` calls guarding form interactions and table reads after search.
+- **`SearchInput.fill()`** in `widgets.py` — Hardcoded 1-second sleep before pressing Enter and 3-second sleep after, to work around a debounce bug (BZ#2140636). Neither sleep is tied to actual DOM state.
+
+The fix for each of these is the same: replace the sleep with `wait_for(lambda: <condition>, timeout=<seconds>)`. But each one requires figuring out what the right condition is for that specific interaction.
+
+### Timing: ActionsDropdown animation race
+
+`ActionsDropdown.open()` checks whether the dropdown is open by reading CSS classes (`open` or `pf-m-expanded`), then the `items` property immediately queries the dropdown menu's DOM children. Under Playwright, the click that opens the dropdown and the CSS class check can complete before the dropdown animation finishes rendering the menu items. The `select` method is worse — it calls `open()`, reads items, closes, then opens again and clicks. Under Playwright's speed, the second open can fire before the first close completes.
+
+This affects virtually every entity in the codebase. Any test that uses a kebab menu, an actions dropdown, or a bulk action menu could hit this.
+
+### Timing: ContextSelector (org/location switching)
+
+`ContextSelector.select_org()` and `select_loc()` click the selector, then immediately query for the target organization or location in the dropdown. There is no wait for the dropdown menu to render. This runs at the start of almost every test session, so if it fails, it fails early and loudly.
+
+### Dialog handling: `cancel=True` is silently broken for native browser dialogs
+
+The Playwright migration installed a `page.on('dialog')` handler that auto-accepts every native browser dialog immediately. This is required by Playwright — unhandled dialogs are auto-dismissed. But it means `handle_alert(cancel=True)` cannot dismiss a native `confirm()` dialog, because the dialog has already been accepted by the time `handle_alert` runs.
+
+In practice, Satellite almost exclusively uses PatternFly modals (DOM elements, not native browser dialogs), so this may never trigger. But if any Satellite page uses a native `confirm()` where dismissal is the correct action, the test will silently do the wrong thing — accept instead of cancel — and pass with incorrect behavior.
+
+49 call sites across 38 entity files use `handle_alert()` or `click(handle_alert=True)`. All of them work correctly for PF modals. Only the native dialog path is broken.
+
+### ConditionalSwitchableView: no-wait reference widget reads
+
+`ConditionalSwitchableView` is a widgetastic descriptor that reads a reference widget (a dropdown, checkbox, or radio group) on every access, then returns the matching sub-view. There are 30 CSV declarations across 11 view files, with 77 registered sub-views.
+
+The risk is that CSV's `__get__` method calls `reference_widget.read()` with no explicit wait. If the reference widget has not rendered yet — which happens when a dropdown selection triggers a form layout change — the read fails immediately. Selenium's implicit waits may have masked this. Playwright has no implicit waits.
+
+The heaviest users are `repository.py` (12 CSVs, nested), `host.py` (3 CSVs), `computeresource.py` (2 CSVs), and `contentviewfilter.py` (2 CSVs). These are exactly the complex views we have not tested yet.
+
+### Multi-tab window management: index-based handle lookup
+
+Four entity methods open new browser tabs (webconsole, dynflow output, host group edit, documentation links). The current implementation uses `context.pages` list indexing — `window_handles[-1]` or `window_handles[1]` — to find the new tab. If Satellite opens tabs asynchronously or a popup appears between the click and the handle lookup, the index could point to the wrong page.
+
+The fix would be to use Playwright's `page.context.expect_page()` to wait for the new tab explicitly, rather than assuming it appears at a specific index.
+
+### What does NOT need fixing
+
+Some areas we investigated turned out to be already handled:
+
+- **File uploads** — widgetastic v2's `FileInput.fill()` already uses Playwright's `set_input_files()`. All 8 file upload widgets across 4 view files will work without changes.
+- **Iframe switching** — widgetastic v2 implements `switch_to_frame()` using Playwright's `frame_locator()`. The one iframe usage (host webconsole) is covered.
+- **Hover/move-to-element** — widgetastic v2's `move_to_element()` uses Playwright's `.hover()`. No changes needed.
+- **ConditionalSwitchableView internals** — The descriptor itself uses no Selenium API. The risk is in the reference widgets it reads, not in CSV's own code.
+
+---
+
+## Playwright Features We Should Adopt
+
+An audit of what Playwright offers versus what we actually use revealed several features that would fix known problems or improve reliability. We are currently using a narrow slice of the Playwright API — mostly `page.evaluate()`, `page.screenshot()`, `page.on()`, and `expect_download()`. Here is what we are missing and where each one helps.
+
+### Features that fix known problems
+
+**`press_sequentially()`** — Types text character by character, firing every key event. This is the fix for the ACE editor bug. Instead of `execute_script("ace.edit(...).setValue(...)")`, which updates the buffer without triggering change listeners, we click the editor's textarea, select all, and type the new content keystroke by keystroke. Slower, but every change listener fires naturally. Implemented in `widgets.py` ACEEditor.fill().
+
+**`expect_popup()`** — Waits for a new browser tab to open, returning the Page object when it appears. This replaces the fragile `context.pages[-1]` index lookup used in four entity methods (host webconsole, dynflow output, host group edit, documentation links). With `expect_popup()`, we get the right page even if tabs open asynchronously or out of order.
+
+**`add_locator_handler()`** — Registers a callback that fires automatically whenever a matching overlay or dialog appears during any Playwright action. This could replace our polling-based `handle_alert()` for PatternFly modals. Instead of 49 explicit `handle_alert()` calls scattered across entity files, a single handler registered at session start would dismiss or confirm modals whenever they block an interaction.
+
+**`page.route()`** and **`expect_response()`** — Intercept or wait for specific network requests. These could replace some of the 37 `time.sleep()` calls that exist because `ensure_page_safe()` does not cover every AJAX response. Instead of sleeping 3 seconds and hoping the table reloaded, we wait for the actual XHR response that populates it.
+
+### Features that improve reliability
+
+**`get_by_role()`, `get_by_label()`, `get_by_text()`** — Semantic locators that find elements by their ARIA role, associated label, or text content. More resilient than XPath because they do not depend on CSS classes or DOM structure. We could use these for new widget code instead of writing XPath locators, though converting existing locators is not worth the effort.
+
+**`expect(locator).to_be_visible()`** and other auto-retrying assertions — Playwright's assertion library retries until a condition is met or a timeout expires. This replaces the `wait_for(lambda: widget.is_displayed, timeout=N)` pattern we use throughout the entity layer. The built-in assertions are cleaner and handle edge cases (like elements that briefly disappear and reappear) that our lambda polling does not.
+
+**`tracing`** — Records a trace of all browser actions, network requests, and DOM snapshots. Traces can be opened in Playwright's Trace Viewer for step-by-step debugging. This would be valuable in CI where video recordings are hard to scrub through. A trace captures what happened at each step, not just what the screen looked like.
+
+**`storage_state()`** — Saves cookies and local storage to a file, which can be loaded into a new browser context. This could speed up test setup by saving a logged-in session state once and reusing it across tests, instead of logging in through the UI for every test.
+
+### What we are not adopting yet
+
+**`page.route()` for request mocking** — Useful for unit-testing UI components against fake API responses, but our tests run against a live Satellite instance. Mocking would defeat the purpose.
+
+**`get_by_test_id()`** — Requires `data-testid` attributes in the Satellite UI HTML. We do not control the Satellite frontend, so we cannot add these attributes. Useful only where they already exist.
 
 ---
 
@@ -344,43 +421,26 @@ We built a `Dockerfile.playwright` and a `Jenkinsfile.playwright` for running te
 ### Commit history (oldest to newest)
 
 ```
-8845d7b fix(deps): remove Selenium, add Playwright dependencies
-d43fb15 fix(core): update session, settings, exceptions for Playwright lifecycle
-3fde6d7 fix(browser): rewrite browser.py with PlaywrightBrowserFactory
-6fec919 fix(views): replace PF3/PF4 widget imports with PF5 across all views
-a18bd6b fix(widgets): reimplement PF3 widgets locally, fix SatTab and FilteredDropdown
-0f51102 fix(entities): replace Selenium API calls with Playwright equivalents
-b92fffb Set default browser to chromium in PlaywrightSettings
-3c4ea79 Skip unknown config sections in Settings.configure()
-e82f515 Fix SatTab locator for Rails-style nav-tabs
-c630cc9 Fix SatTab click and is_active for Rails-style tabs
-4f645ad Fix FilteredDropdown to click Select2 container instead of arrow
-0fc2495 fix(browser): add video recording support and fix exception imports
-11f1cf4 fix(views): rewrite TemplateEditor fullscreen and convert Bootstrap buttons
-4353f19 fix(views): override ScheduledChart.read() to use inner_text()
-d3ebf7f fix(views): convert Bootstrap buttons to Button(locator=...) pattern
-e08ac8d fix(entities): fix Playwright API incompatibilities in entity methods
-fa7b5e6 fix(views,widgets): XPath scoping audit pass 2 and import consolidation
-7dd3fbb fix(views): convert remaining Bootstrap buttons to Button(locator=...)
-4cc66d9 fix(browser): override text() to use inner_text() instead of text_content()
-79f5028 fix(browser): fall back to text_content() for SVG elements in text()
-cf61077 fix(widgets): convert SatSelect JS to Playwright arrow function format
-b7d8021 fix(widgets): fix ActionsDropdown and FieldWithEditButton for Playwright
-1714bde fix(widgets): fix CVESelect portaled menu and ActionsDropdown locators
-313e4bd fix(xpath): restore // on multi-line string continuation lines
-bc20bf4 fix(browser): use expect_download() for reliable file download handling
+424dfb6 fix(deps): remove Selenium, add Playwright and PF5 dependencies
+9d4c387 fix(core): update session, settings, exceptions, and navigation for Playwright
+3459adf fix(browser): rewrite browser.py with PlaywrightBrowserFactory
+2d8ad51 fix(widgets): reimplement PF3 widgets and fix Playwright incompatibilities
+f940197 fix(views): replace PF3/PF4 imports with PF5, fix XPath and buttons
+aa3af5c fix(entities): replace Selenium API calls and add download triggers
 ```
 
 ---
 
 ## What's Next
 
-1. **Fix the ACE editor.** This is the immediate blocker. Most promising approach: use Playwright's keyboard API to type into the editor, or identify the correct ACE event callback that Satellite binds to sync content to the form.
+1. **Validate the ACE editor fix.** Reimplemented `ACEEditor.fill()` using `press_sequentially()` instead of `setValue()`. Needs a test run against `test_jobtemplate::test_positive_end_to_end` to confirm the form sync issue is resolved.
 
-2. **Test the complex views.** Run tests that exercise host creation, content view management, compute resource forms, and ansible role assignment. Each of these will likely surface new widget issues that need fixing.
+2. **Adopt `expect_popup()` for multi-tab handling.** Replace the index-based `context.pages[-1]` lookups in four entity methods with `expect_popup()` to eliminate the race condition.
 
-3. **Clean up the commit history.** Squash and reorganize the 25 airgun commits into a reviewable series before opening PRs.
+3. **Test the complex views.** Run tests that exercise host creation, content view management, compute resource forms, and ansible role assignment. Each of these will likely surface new widget issues that need fixing.
 
-4. **Write the migration guide.** Document the patterns that changed so other contributors can maintain the Playwright-based codebase.
+4. **Replace `time.sleep()` calls with condition-based waits.** Use `expect_response()` or `wait_for` with DOM conditions instead of the 37 hardcoded sleeps across entity files.
 
-5. **Validate the CI pipeline.** Trigger a real Jenkins run with the Playwright container to confirm the infrastructure works end-to-end.
+5. **Write the migration guide.** Document the patterns that changed so other contributors can maintain the Playwright-based codebase.
+
+6. **Validate the CI pipeline.** Trigger a real Jenkins run with the Playwright container to confirm the infrastructure works end-to-end.
